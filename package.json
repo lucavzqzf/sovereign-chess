@@ -1,0 +1,10 @@
+{
+  "name": "sovereign-chess-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Serveur d'echecs en ligne de l'ecosysteme Sovereign",
+  "main": "server.js",
+  "scripts": { "start": "node server.js", "test": "node test.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "chess.js": "^1.4.0", "ws": "^8.18.0" }
+}
