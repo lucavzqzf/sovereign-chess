@@ -8,13 +8,34 @@
 const http = require('http');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
-const { Chess } = require('chess.js');
+const { Chess: ChessBase } = require('chess.js');
+class Chess extends ChessBase { load(f, o) { return super.load(f, Object.assign({}, o, { skipValidation: true })); } }
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const AUTH_SECRET = process.env.AUTH_SECRET || '';
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
 const SUPABASE_KEY = process.env.SUPABASE_KEY || '';
 const START_MS = parseInt(process.env.CLOCK_MS || String(10 * 60 * 1000), 10); // 10 minutes
+const MODES = { bullet: { ms: 60000, label: 'Bullet' }, blitz: { ms: 180000, label: 'Blitz' }, rapid: { ms: START_MS, label: 'Rapide' }, random: { ms: START_MS, label: 'Aléatoire' } };
+const modeOf = (m) => (typeof m === 'string' && MODES[m] ? m : 'rapid');
+function randomFen() {
+  const bag = ['k', 'q', 'r', 'r', 'b', 'b', 'n', 'n', 'p', 'p', 'p', 'p', 'p', 'p', 'p', 'p'];
+  for (let t = 0; t < 500; t++) {
+    const s = bag.slice();
+    for (let i = s.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [s[i], s[j]] = [s[j], s[i]]; }
+    const r1 = s.slice(0, 8), r2 = s.slice(8); // r1 = rangée 1 (blancs), r2 = rangée 2
+    const row = (x, up) => x.map((p) => (up ? p.toUpperCase() : p)).join('').replace(/1+/g, (m) => m.length);
+    const wh = (r) => r.map((p) => p.toUpperCase()).join('');
+    const bl = (r) => r.join('');
+    const mk = (turn) => `${bl(r1)}/${bl(r2)}/8/8/8/8/${wh(r2)}/${wh(r1)} ${turn} - - 0 1`;
+    try {
+      const a = new Chess(mk('w')), b = new Chess(mk('b'));
+      if (a.inCheck() || b.inCheck() || a.moves().length === 0 || b.moves().length === 0) continue;
+      return mk('w');
+    } catch (e) { /* retry */ }
+  }
+  return undefined;
+}
 const ABORT_MS = parseInt(process.env.ABORT_MS || '30000', 10);                // 30 s pour jouer son 1er coup
 const RECONNECT_MS = parseInt(process.env.RECONNECT_MS || '60000', 10);       // 60 s pour revenir
 const CHALLENGE_MS = 60000;
@@ -136,21 +157,22 @@ function clocksNow(g) {
 
 function gameState(g, color) {
   return {
-    t: 'game', id: g.id, color, fen: g.chess.fen(),
+    t: 'game', id: g.id, color, mode: g.mode, startFen: g.startFen, startMs: MODES[g.mode].ms, fen: g.chess.fen(),
     white: { pseudo: g.white.pseudo, elo: g.white.elo }, black: { pseudo: g.black.pseudo, elo: g.black.elo },
     moves: g.sans, clocks: clocksNow(g), turn: g.chess.turn(), plies: g.plies,
     last: g.lastMove, chat: g.chatP.slice(-50), drawOffer: g.drawOffer, abortMs: g.plies < 2 ? Math.max(0, g.abortAt - Date.now()) : 0,
   };
 }
 
-function startGame(a, b) {
+function startGame(a, b, mode = 'rapid') {
   const [w, bl] = Math.random() < 0.5 ? [a, b] : [b, a];
   const g = {
-    id: nextGameId++, status: 'playing', chess: new Chess(),
+    id: nextGameId++, status: 'playing', startFen: mode === 'random' ? randomFen() : undefined, chess: null,
     white: { key: w.key, pseudo: w.pseudo, elo: w.elo }, black: { key: bl.key, pseudo: bl.pseudo, elo: bl.elo },
-    clocks: { w: START_MS, b: START_MS }, lastTick: Date.now(), plies: 0, sans: [], lastMove: null,
+    mode, clocks: { w: MODES[mode].ms, b: MODES[mode].ms }, lastTick: Date.now(), plies: 0, sans: [], lastMove: null,
     drawOffer: null, specs: new Set(), chatP: [], chatS: [], abortAt: Date.now() + ABORT_MS, disc: { w: 0, b: 0 }, started: new Date(),
   };
+  g.chess = g.startFen ? new Chess(g.startFen) : new Chess();
   games.set(g.id, g);
   for (const u of [w, bl]) { leaveWatch(u); u.game = g.id; u.queuedAt = 0; }
   for (const k of [...challenges.keys()]) { const c = challenges.get(k); if (c.from === a.key || c.to === a.key || c.from === b.key || c.to === b.key) challenges.delete(k); }
@@ -183,11 +205,12 @@ async function endGame(g, result, reason) {
   let rec = null;
   for (let i = 0; i < 3 && !rec; i++) {
     try {
-      const gm = new Chess();
+      const gm = g.startFen ? new Chess(g.startFen) : new Chess();
+      if (g.startFen) { gm.setHeader('SetUp', '1'); gm.setHeader('FEN', g.startFen); gm.setHeader('Variant', 'Aleatoire'); }
       for (const s of g.sans) gm.move(s);
       gm.setHeader('White', g.white.pseudo); gm.setHeader('Black', g.black.pseudo);
       gm.setHeader('Result', result); gm.setHeader('Date', g.started.toISOString().slice(0, 10).replace(/-/g, '.'));
-      gm.setHeader('TimeControl', '600+0');
+      gm.setHeader('TimeControl', MODES[g.mode].ms / 1000 + '+0');
       rec = await store.recordGame({ white: g.white.pseudo, black: g.black.pseudo, result, reason, pgn: gm.pgn(), moves: Math.ceil(g.plies / 2) });
     } catch (e) {
       console.error('recordGame échec', i + 1, e.message);
@@ -274,13 +297,13 @@ setInterval(() => {
     const range = 100 + Math.floor((now - a.queuedAt) / 5000) * 50;
     let best = null;
     for (const b of q) {
-      if (b === a || used.has(b.key)) continue;
+      if (b === a || used.has(b.key) || b.queueMode !== a.queueMode) continue;
       const rb = 100 + Math.floor((now - b.queuedAt) / 5000) * 50;
       const diff = Math.abs(a.elo - b.elo);
       if (diff <= Math.max(range, rb) && (!best || diff < Math.abs(a.elo - best.elo))) best = b;
     }
-    if (best) { used.add(a.key); used.add(best.key); startGame(a, best); }
-    else sendUser(a, { t: 'queue', state: 'searching', range, waited: Math.floor((now - a.queuedAt) / 1000) });
+    if (best) { used.add(a.key); used.add(best.key); startGame(a, best, a.queueMode); }
+    else sendUser(a, { t: 'queue', state: 'searching', mode: a.queueMode, range, waited: Math.floor((now - a.queuedAt) / 1000) });
   }
 }, 1000);
 
@@ -330,7 +353,7 @@ wss.on('connection', (ws) => {
       const old = users.get(key);
       if (old && old.ws !== ws) { send(old.ws, { t: 'replaced' }); try { old.ws.close(4002, 'replaced'); } catch (e) { /* ok */ } }
       if (old && old.watch) leaveWatch(old);
-      user = { key, pseudo: info.pseudo, ws, elo: info.elo, game: old ? old.game : 0, queuedAt: 0, bucket: 20, bucketAt: Date.now(), watch: 0, chatAt: 0 };
+      user = { key, pseudo: info.pseudo, ws, elo: info.elo, game: old ? old.game : 0, queuedAt: 0, bucket: 20, bucketAt: Date.now(), watch: 0, chatAt: 0, queueMode: 'rapid' };
       users.set(key, user);
       send(ws, { t: 'auth_ok', me: info });
       const g = user.game && games.get(user.game);
@@ -349,7 +372,7 @@ wss.on('connection', (ws) => {
       case 'ping': send(ws, { t: 'pong' }); break;
       case 'queue_join':
         if (g) return send(ws, { t: 'error', error: 'Tu es déjà en partie.' });
-        leaveWatch(user); user.queuedAt = Date.now(); send(ws, { t: 'queue', state: 'searching', range: 100, waited: 0 }); break;
+        leaveWatch(user); user.queueMode = modeOf(m.mode); user.queuedAt = Date.now(); send(ws, { t: 'queue', state: 'searching', mode: user.queueMode, range: 100, waited: 0 }); break;
       case 'queue_leave': user.queuedAt = 0; send(ws, { t: 'queue', state: 'idle' }); break;
       case 'challenge': {
         const target = typeof m.to === 'string' ? users.get(m.to.trim().toLowerCase()) : null;
@@ -358,9 +381,10 @@ wss.on('connection', (ws) => {
         if (target.key === user.key) return send(ws, { t: 'error', error: 'Tu ne peux pas te défier toi-même.' });
         if (target.game) return send(ws, { t: 'error', error: 'Ce joueur est déjà en partie.' });
         user.queuedAt = 0;
-        challenges.set(`${user.key}>${target.key}`, { from: user.key, to: target.key, expires: Date.now() + CHALLENGE_MS });
-        send(ws, { t: 'challenge_sent', to: target.pseudo });
-        sendUser(target, { t: 'challenge_in', from: user.pseudo, elo: user.elo });
+        const cmode = modeOf(m.mode);
+        challenges.set(`${user.key}>${target.key}`, { from: user.key, to: target.key, mode: cmode, expires: Date.now() + CHALLENGE_MS });
+        send(ws, { t: 'challenge_sent', to: target.pseudo, mode: cmode });
+        sendUser(target, { t: 'challenge_in', from: user.pseudo, elo: user.elo, mode: cmode });
         break;
       }
       case 'challenge_cancel': {
@@ -374,7 +398,7 @@ wss.on('connection', (ws) => {
         challenges.delete(`${from.key}>${user.key}`);
         if (m.t === 'challenge_decline') return sendUser(from, { t: 'challenge_end', to: user.pseudo, why: 'refusé' });
         if (g || from.game) return send(ws, { t: 'error', error: 'Impossible : une partie est déjà en cours.' });
-        startGame(from, user);
+        startGame(from, user, c.mode || 'rapid');
         break;
       }
       case 'move': {
@@ -425,7 +449,7 @@ wss.on('connection', (ws) => {
         break;
       }
       case 'games_list': {
-        const rows = [...games.values()].filter((x) => x.status === 'playing').map((x) => ({ id: x.id, white: { pseudo: x.white.pseudo, elo: x.white.elo }, black: { pseudo: x.black.pseudo, elo: x.black.elo }, plies: x.plies, specs: x.specs.size }));
+        const rows = [...games.values()].filter((x) => x.status === 'playing').map((x) => ({ id: x.id, white: { pseudo: x.white.pseudo, elo: x.white.elo }, black: { pseudo: x.black.pseudo, elo: x.black.elo }, plies: x.plies, mode: x.mode, specs: x.specs.size }));
         rows.sort((p, q) => (q.white.elo + q.black.elo) - (p.white.elo + p.black.elo));
         send(ws, { t: 'games', rows }); break;
       }
