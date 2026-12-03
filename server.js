@@ -158,7 +158,7 @@ function clocksNow(g) {
 
 function gameState(g, color) {
   return {
-    t: 'game', id: g.id, color, mode: g.mode, bot: !!g.bot, startFen: g.startFen, startMs: MODES[g.mode].ms, fen: g.chess.fen(),
+    t: 'game', id: g.id, color, mode: g.mode, bot: !!g.bot, bmode: g.bmode, startFen: g.startFen, startMs: MODES[g.mode].ms, fen: g.chess.fen(),
     white: { pseudo: g.white.pseudo, elo: g.white.elo }, black: { pseudo: g.black.pseudo, elo: g.black.elo },
     moves: g.sans, clocks: clocksNow(g), turn: g.chess.turn(), plies: g.plies,
     last: g.lastMove, chat: g.chatP.slice(-50), drawOffer: g.drawOffer, abortMs: g.plies < 2 ? Math.max(0, g.abortAt - Date.now()) : 0,
@@ -473,7 +473,7 @@ wss.on('connection', (ws) => {
         break;
       }
       case 'games_list': {
-        const rows = [...games.values()].filter((x) => x.status === 'playing').map((x) => ({ id: x.id, white: { pseudo: x.white.pseudo, elo: x.white.elo }, black: { pseudo: x.black.pseudo, elo: x.black.elo }, plies: x.plies, mode: x.mode, bot: !!x.bot, specs: x.specs.size }));
+        const rows = [...games.values()].filter((x) => x.status === 'playing').map((x) => ({ id: x.id, white: { pseudo: x.white.pseudo, elo: x.white.elo }, black: { pseudo: x.black.pseudo, elo: x.black.elo }, plies: x.plies, mode: x.mode, bot: !!x.bot, bmode: x.bmode, specs: x.specs.size }));
         rows.sort((p, q) => (q.white.elo + q.black.elo) - (p.white.elo + p.black.elo));
         send(ws, { t: 'games', rows }); break;
       }
@@ -494,7 +494,9 @@ wss.on('connection', (ws) => {
         leaveWatch(user); user.queuedAt = 0;
         const elo = Math.max(100, Math.min(3200, Math.round(Number(m.elo)) || 1000)); const col = m.color === 'b' ? 'b' : 'w';
         const me = { key: user.key, pseudo: user.pseudo, elo: user.elo }; const id = nextGameId++; const bot = { key: 'bot:' + id, pseudo: 'Ordinateur', elo };
-        const bg = { id, status: 'playing', bot: true, owner: user.key, startFen: undefined, chess: new Chess(), white: col === 'w' ? me : bot, black: col === 'w' ? bot : me, mode: 'bot', clocks: { w: 0, b: 0 }, lastTick: Date.now(), plies: 0, sans: [], lastMove: null, drawOffer: null, specs: new Set(), chatP: [], chatS: [], abortAt: 0, disc: { w: 0, b: 0 }, started: new Date(), lastAct: Date.now(), discAt: 0 };
+        let sf; if (typeof m.startFen === 'string' && m.startFen.length < 100) { try { new Chess(m.startFen); sf = m.startFen; } catch (e) { sf = undefined; } }
+        const bmode = MODES[m.bmode] && m.bmode !== 'bot' ? m.bmode : 'rapid';
+        const bg = { id, status: 'playing', bot: true, bmode: m.free ? 'free' : bmode, owner: user.key, startFen: sf, chess: sf ? new Chess(sf) : new Chess(), white: col === 'w' ? me : bot, black: col === 'w' ? bot : me, mode: 'bot', clocks: { w: 0, b: 0 }, lastTick: Date.now(), plies: 0, sans: [], lastMove: null, drawOffer: null, specs: new Set(), chatP: [], chatS: [], abortAt: 0, disc: { w: 0, b: 0 }, started: new Date(), lastAct: Date.now(), discAt: 0 };
         if (Array.isArray(m.moves)) for (const s of m.moves.slice(0, 600)) { try { const mv = bg.chess.move(String(s)); bg.plies++; bg.sans.push(mv.san); bg.lastMove = { from: mv.from, to: mv.to }; } catch (e) { break; } }
         games.set(id, bg); user.botGame = id; send(ws, { t: 'bot_ok', id }); break;
       }
