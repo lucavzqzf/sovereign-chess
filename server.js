@@ -1,0 +1,432 @@
+// SOVEREIGN CHESS - serveur d'échecs en ligne (WebSocket)
+// Variables d'environnement (Render > Environment) :
+//   AUTH_SECRET    : le MÊME secret que le serveur de jeu (table auth_config de Supabase)
+//   SUPABASE_URL   : https://xxxx.supabase.co
+//   SUPABASE_KEY   : la clé publique "anon"
+//   PORT           : fourni par Render
+// Sans SUPABASE_URL, le serveur tourne en mémoire (mode test, rien n'est sauvegardé).
+const http = require('http');
+const crypto = require('crypto');
+const { WebSocketServer } = require('ws');
+const { Chess } = require('chess.js');
+
+const PORT = parseInt(process.env.PORT || '8080', 10);
+const AUTH_SECRET = process.env.AUTH_SECRET || '';
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+const SUPABASE_KEY = process.env.SUPABASE_KEY || '';
+const START_MS = parseInt(process.env.CLOCK_MS || String(10 * 60 * 1000), 10); // 10 minutes
+const ABORT_MS = parseInt(process.env.ABORT_MS || '30000', 10);                // 30 s pour jouer son 1er coup
+const RECONNECT_MS = parseInt(process.env.RECONNECT_MS || '60000', 10);       // 60 s pour revenir
+const CHALLENGE_MS = 60000;
+const START_ELO = 1000;
+
+// ---------------------------------------------------------------- Elo (copie du SQL, pour le mode mémoire)
+function eloUpdate(w, b, result) {
+  const k = (p) => (p.games < 20 ? 40 : p.elo >= 2400 ? 10 : 20);
+  const ew = 1 / (1 + Math.pow(10, (b.elo - w.elo) / 400));
+  const sw = result === '1-0' ? 1 : result === '0-1' ? 0 : 0.5;
+  return {
+    w: Math.max(100, w.elo + Math.round(k(w) * (sw - ew))),
+    b: Math.max(100, b.elo + Math.round(k(b) * ((1 - sw) - (1 - ew)))),
+  };
+}
+
+// ---------------------------------------------------------------- Stockage
+function makeSupabaseStore() {
+  async function rpc(name, args) {
+    const headers = { 'Content-Type': 'application/json', apikey: SUPABASE_KEY };
+    if (SUPABASE_KEY.startsWith('eyJ')) headers.Authorization = 'Bearer ' + SUPABASE_KEY;
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${name}`, {
+      method: 'POST', headers, body: JSON.stringify(args), signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) throw new Error(`rpc ${name} -> ${res.status} ${(await res.text()).slice(0, 200)}`);
+    return res.json();
+  }
+  return {
+    name: 'supabase',
+    getPlayer: (pseudo) => rpc('chess_get_player', { p_secret: AUTH_SECRET, p_pseudo: pseudo }),
+    recordGame: (g) => rpc('chess_record_game', {
+      p_secret: AUTH_SECRET, p_white: g.white, p_black: g.black, p_result: g.result,
+      p_reason: g.reason, p_pgn: g.pgn, p_moves: g.moves,
+    }),
+    leaderboard: (n) => rpc('chess_leaderboard', { p_limit: n }),
+    history: (pseudo, n) => rpc('chess_history', { p_pseudo: pseudo, p_limit: n }),
+  };
+}
+
+function makeMemoryStore() {
+  const players = new Map();
+  const games = [];
+  const get = (pseudo) => {
+    const key = pseudo.toLowerCase();
+    if (!players.has(key)) players.set(key, { pseudo, elo: START_ELO, peak: START_ELO, games: 0, wins: 0, losses: 0, draws: 0 });
+    return players.get(key);
+  };
+  return {
+    name: 'memory',
+    async getPlayer(pseudo) {
+      const p = get(pseudo);
+      const rank = [...players.values()].filter((x) => x.games > 0 && x.elo > p.elo).length + 1;
+      return { ...p, rank };
+    },
+    async recordGame(g) {
+      const w = get(g.white), b = get(g.black);
+      const n = eloUpdate(w, b, g.result);
+      const out = { white: { before: w.elo, after: n.w }, black: { before: b.elo, after: n.b } };
+      const res = g.result;
+      w.elo = n.w; b.elo = n.b; w.peak = Math.max(w.peak, w.elo); b.peak = Math.max(b.peak, b.elo);
+      w.games++; b.games++;
+      if (res === '1-0') { w.wins++; b.losses++; } else if (res === '0-1') { b.wins++; w.losses++; } else { w.draws++; b.draws++; }
+      games.push({ id: games.length + 1, white: w.pseudo, black: b.pseudo, result: res, reason: g.reason, moves: g.moves,
+        wb: out.white.before, bb: out.black.before, wa: n.w, ba: n.b, created_at: new Date().toISOString() });
+      return out;
+    },
+    async leaderboard(n) {
+      return [...players.values()].filter((p) => p.games > 0).sort((a, b) => b.elo - a.elo || b.games - a.games).slice(0, n)
+        .map(({ pseudo, elo, games, wins, losses, draws }) => ({ pseudo, elo, games, wins, losses, draws }));
+    },
+    async history(pseudo, n) {
+      const key = pseudo.toLowerCase();
+      return games.filter((g) => g.white.toLowerCase() === key || g.black.toLowerCase() === key).slice(-n).reverse().map((g) => {
+        const isW = g.white.toLowerCase() === key;
+        const outcome = g.result === '1/2-1/2' ? 'd' : ((g.result === '1-0') === isW ? 'w' : 'l');
+        return { id: g.id, opponent: isW ? g.black : g.white, color: isW ? 'w' : 'b', opp_elo: isW ? g.bb : g.wb,
+          delta: isW ? g.wa - g.wb : g.ba - g.bb, elo_after: isW ? g.wa : g.ba, outcome, reason: g.reason, moves: g.moves, created_at: g.created_at };
+      });
+    },
+  };
+}
+
+const store = SUPABASE_URL && SUPABASE_KEY ? makeSupabaseStore() : makeMemoryStore();
+
+// ---------------------------------------------------------------- Jeton du compte (même format que acct_make_token)
+function verifyToken(pseudo, token) {
+  if (!AUTH_SECRET || typeof token !== 'string' || typeof pseudo !== 'string') return false;
+  const m = /^(\d{1,12})\.([0-9a-f]{64})$/.exec(token);
+  if (!m) return false;
+  if (parseInt(m[1], 10) < Math.floor(Date.now() / 1000)) return false;
+  const want = crypto.createHmac('sha256', AUTH_SECRET).update(`${pseudo}|${m[1]}`).digest('hex');
+  return crypto.timingSafeEqual(Buffer.from(want), Buffer.from(m[2]));
+}
+
+// ---------------------------------------------------------------- État
+const users = new Map();      // clé pseudo minuscule -> { key, pseudo, ws, elo, game, queuedAt, rate }
+const games = new Map();      // id -> game
+const challenges = new Map(); // "from>to" -> { from, to, expires }
+let nextGameId = 1;
+
+const send = (ws, obj) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); };
+const sendUser = (u, obj) => { if (u) send(u.ws, obj); };
+
+function hasMatingMaterial(chess, color) {
+  let minors = 0;
+  for (const row of chess.board()) for (const sq of row) {
+    if (!sq || sq.color !== color) continue;
+    if (sq.type === 'p' || sq.type === 'r' || sq.type === 'q') return true;
+    if (sq.type === 'n' || sq.type === 'b') minors++;
+  }
+  return minors >= 2;
+}
+
+function clocksNow(g) {
+  const c = { w: g.clocks.w, b: g.clocks.b };
+  if (g.status === 'playing' && g.plies >= 2) c[g.chess.turn()] = Math.max(0, c[g.chess.turn()] - (Date.now() - g.lastTick));
+  return c;
+}
+
+function gameState(g, color) {
+  return {
+    t: 'game', id: g.id, color, fen: g.chess.fen(),
+    white: { pseudo: g.white.pseudo, elo: g.white.elo }, black: { pseudo: g.black.pseudo, elo: g.black.elo },
+    moves: g.sans, clocks: clocksNow(g), turn: g.chess.turn(), plies: g.plies,
+    last: g.lastMove, drawOffer: g.drawOffer, abortMs: g.plies < 2 ? Math.max(0, g.abortAt - Date.now()) : 0,
+  };
+}
+
+function startGame(a, b) {
+  const [w, bl] = Math.random() < 0.5 ? [a, b] : [b, a];
+  const g = {
+    id: nextGameId++, status: 'playing', chess: new Chess(),
+    white: { key: w.key, pseudo: w.pseudo, elo: w.elo }, black: { key: bl.key, pseudo: bl.pseudo, elo: bl.elo },
+    clocks: { w: START_MS, b: START_MS }, lastTick: Date.now(), plies: 0, sans: [], lastMove: null,
+    drawOffer: null, abortAt: Date.now() + ABORT_MS, disc: { w: 0, b: 0 }, started: new Date(),
+  };
+  games.set(g.id, g);
+  for (const u of [w, bl]) { u.game = g.id; u.queuedAt = 0; }
+  for (const k of [...challenges.keys()]) { const c = challenges.get(k); if (c.from === a.key || c.to === a.key || c.from === b.key || c.to === b.key) challenges.delete(k); }
+  sendUser(w, gameState(g, 'w'));
+  sendUser(bl, gameState(g, 'b'));
+  return g;
+}
+
+const colorOf = (g, u) => (g.white.key === u.key ? 'w' : g.black.key === u.key ? 'b' : null);
+
+async function endGame(g, result, reason) {
+  if (g.status !== 'playing') return;
+  g.status = 'over';
+  games.delete(g.id);
+  const users2 = [users.get(g.white.key), users.get(g.black.key)];
+  for (const u of users2) if (u) { u.game = 0; if (u.ws.readyState !== 1) users.delete(u.key); }
+  const base = { t: 'over', id: g.id, result, reason, fen: g.chess.fen(), moves: g.sans };
+  // Abandon avant que chacun ait joué : partie annulée, pas d'Elo
+  if (result === '*') {
+    for (const u of users2) sendUser(u, { ...base, aborted: true });
+    return;
+  }
+  let rec = null;
+  for (let i = 0; i < 3 && !rec; i++) {
+    try {
+      const gm = new Chess();
+      for (const s of g.sans) gm.move(s);
+      gm.setHeader('White', g.white.pseudo); gm.setHeader('Black', g.black.pseudo);
+      gm.setHeader('Result', result); gm.setHeader('Date', g.started.toISOString().slice(0, 10).replace(/-/g, '.'));
+      gm.setHeader('TimeControl', '600+0');
+      rec = await store.recordGame({ white: g.white.pseudo, black: g.black.pseudo, result, reason, pgn: gm.pgn(), moves: Math.ceil(g.plies / 2) });
+    } catch (e) {
+      console.error('recordGame échec', i + 1, e.message);
+      await new Promise((r) => setTimeout(r, 800));
+    }
+  }
+  for (const [u, side] of [[users2[0], 'white'], [users2[1], 'black']]) {
+    if (!u) continue;
+    const info = rec ? rec[side] : null;
+    if (info) u.elo = info.after;
+    sendUser(u, { ...base, saved: !!rec, elo: info ? info.after : u.elo, delta: info ? info.after - info.before : 0 });
+  }
+  leaderboardCache.at = 0;
+}
+
+function applyMove(g, u, m) {
+  if (g.status !== 'playing') return 'Partie terminée';
+  const side = colorOf(g, u);
+  if (!side || g.chess.turn() !== side) return 'Pas ton tour';
+  if (!m || typeof m.from !== 'string' || typeof m.to !== 'string') return 'Coup invalide';
+  const now = Date.now();
+  if (g.plies >= 2) {
+    g.clocks[side] -= now - g.lastTick;
+    if (g.clocks[side] <= 0) { g.clocks[side] = 0; finishTimeout(g, side); return null; }
+  }
+  let mv;
+  try { mv = g.chess.move({ from: m.from, to: m.to, promotion: typeof m.promotion === 'string' ? m.promotion : undefined }); }
+  catch (e) { mv = null; }
+  if (!mv) { g.lastTick = now; return 'Coup illégal'; }
+  g.plies++; g.sans.push(mv.san); g.lastTick = now; g.lastMove = { from: mv.from, to: mv.to };
+  g.drawOffer = null;
+  if (g.plies < 2) g.abortAt = now + ABORT_MS;
+  const payload = { t: 'move', id: g.id, san: mv.san, from: mv.from, to: mv.to, fen: g.chess.fen(), clocks: clocksNow(g), turn: g.chess.turn(), plies: g.plies, flags: mv.flags };
+  sendUser(users.get(g.white.key), payload); sendUser(users.get(g.black.key), payload);
+  if (g.chess.isCheckmate()) endGame(g, side === 'w' ? '1-0' : '0-1', 'mat');
+  else if (g.chess.isStalemate()) endGame(g, '1/2-1/2', 'pat');
+  else if (g.chess.isThreefoldRepetition()) endGame(g, '1/2-1/2', 'répétition');
+  else if (g.chess.isInsufficientMaterial()) endGame(g, '1/2-1/2', 'matériel insuffisant');
+  else if (g.chess.isDrawByFiftyMoves()) endGame(g, '1/2-1/2', 'règle des 50 coups');
+  return null;
+}
+
+function finishTimeout(g, loserSide) {
+  const winner = loserSide === 'w' ? 'b' : 'w';
+  if (!hasMatingMaterial(g.chess, winner)) endGame(g, '1/2-1/2', 'temps écoulé (matériel insuffisant)');
+  else endGame(g, winner === 'w' ? '1-0' : '0-1', 'temps écoulé');
+}
+
+// ---------------------------------------------------------------- Boucle (horloges, abandons, matchmaking)
+setInterval(() => {
+  const now = Date.now();
+  for (const g of [...games.values()]) {
+    if (g.status !== 'playing') continue;
+    const turn = g.chess.turn();
+    if (g.plies < 2) {
+      if (now > g.abortAt) endGame(g, '*', 'aucun coup joué');
+      continue;
+    }
+    if (g.clocks[turn] - (now - g.lastTick) <= 0) { g.clocks[turn] = 0; finishTimeout(g, turn); continue; }
+    for (const side of ['w', 'b']) {
+      const key = side === 'w' ? g.white.key : g.black.key;
+      const u = users.get(key);
+      if (!u || !u.ws || u.ws.readyState !== 1) {
+        if (!g.disc[side]) g.disc[side] = now;
+        if (now - g.disc[side] > RECONNECT_MS) { endGame(g, side === 'w' ? '0-1' : '1-0', 'abandon (déconnexion)'); break; }
+      } else g.disc[side] = 0;
+    }
+  }
+  for (const [k, c] of challenges) if (c.expires < now) {
+    challenges.delete(k);
+    sendUser(users.get(c.from), { t: 'challenge_end', to: users.get(c.to)?.pseudo || '', why: 'expiré' });
+    sendUser(users.get(c.to), { t: 'challenge_cancel', from: users.get(c.from)?.pseudo || '' });
+  }
+}, 250);
+
+setInterval(() => {
+  // Matchmaking : fenêtre d'Elo de ±100 qui s'élargit de 50 toutes les 5 s
+  const q = [...users.values()].filter((u) => u.queuedAt && !u.game && u.ws.readyState === 1).sort((a, b) => a.queuedAt - b.queuedAt);
+  const now = Date.now();
+  const used = new Set();
+  for (const a of q) {
+    if (used.has(a.key)) continue;
+    const range = 100 + Math.floor((now - a.queuedAt) / 5000) * 50;
+    let best = null;
+    for (const b of q) {
+      if (b === a || used.has(b.key)) continue;
+      const rb = 100 + Math.floor((now - b.queuedAt) / 5000) * 50;
+      const diff = Math.abs(a.elo - b.elo);
+      if (diff <= Math.max(range, rb) && (!best || diff < Math.abs(a.elo - best.elo))) best = b;
+    }
+    if (best) { used.add(a.key); used.add(best.key); startGame(a, best); }
+    else sendUser(a, { t: 'queue', state: 'searching', range, waited: Math.floor((now - a.queuedAt) / 1000) });
+  }
+}, 1000);
+
+setInterval(() => {
+  const n = [...users.values()].filter((u) => u.ws.readyState === 1).length;
+  const inQ = [...users.values()].filter((u) => u.queuedAt).length;
+  for (const u of users.values()) sendUser(u, { t: 'online', n, queue: inQ, games: games.size });
+}, 5000);
+
+// ---------------------------------------------------------------- Cache classement
+const leaderboardCache = { at: 0, data: [] };
+async function getLeaderboard() {
+  if (Date.now() - leaderboardCache.at > 15000) {
+    try { leaderboardCache.data = await store.leaderboard(50); leaderboardCache.at = Date.now(); } catch (e) { console.error('leaderboard', e.message); }
+  }
+  return leaderboardCache.data;
+}
+
+// ---------------------------------------------------------------- Connexions
+const server = http.createServer((req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  if (req.url === '/' || req.url === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, service: 'sovereign-chess', store: store.name, players: users.size, games: games.size }));
+  } else { res.writeHead(404); res.end('not found'); }
+});
+const wss = new WebSocketServer({ server, maxPayload: 4096 });
+
+wss.on('connection', (ws) => {
+  let user = null;
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  const timer = setTimeout(() => { if (!user) ws.close(4001, 'auth timeout'); }, 10000);
+
+  ws.on('message', async (raw) => {
+    let m;
+    try { m = JSON.parse(raw.toString()); } catch (e) { return; }
+    if (!m || typeof m.t !== 'string') return;
+
+    if (!user) {
+      if (m.t !== 'auth') return;
+      if (!verifyToken(m.pseudo, m.token)) { send(ws, { t: 'auth_fail', error: 'Session expirée. Reconnecte-toi.' }); return; }
+      let info;
+      try { info = await store.getPlayer(m.pseudo); } catch (e) { console.error('getPlayer', e.message); send(ws, { t: 'auth_fail', error: 'Base de données indisponible, réessaie.' }); return; }
+      clearTimeout(timer);
+      const key = info.pseudo.toLowerCase();
+      const old = users.get(key);
+      if (old && old.ws !== ws) { send(old.ws, { t: 'replaced' }); try { old.ws.close(4002, 'replaced'); } catch (e) { /* ok */ } }
+      user = { key, pseudo: info.pseudo, ws, elo: info.elo, game: old ? old.game : 0, queuedAt: 0, bucket: 20, bucketAt: Date.now() };
+      users.set(key, user);
+      send(ws, { t: 'auth_ok', me: info });
+      const g = user.game && games.get(user.game);
+      if (g) { sendUser(user, gameState(g, colorOf(g, user))); g.disc[colorOf(g, user)] = 0; } else user.game = 0;
+      return;
+    }
+
+    // anti-spam : 20 messages d'avance, +10 / seconde
+    const now = Date.now();
+    user.bucket = Math.min(20, user.bucket + (now - user.bucketAt) / 100); user.bucketAt = now;
+    if (user.bucket < 1) return;
+    user.bucket -= 1;
+
+    const g = user.game ? games.get(user.game) : null;
+    switch (m.t) {
+      case 'ping': send(ws, { t: 'pong' }); break;
+      case 'queue_join':
+        if (g) return send(ws, { t: 'error', error: 'Tu es déjà en partie.' });
+        user.queuedAt = Date.now(); send(ws, { t: 'queue', state: 'searching', range: 100, waited: 0 }); break;
+      case 'queue_leave': user.queuedAt = 0; send(ws, { t: 'queue', state: 'idle' }); break;
+      case 'challenge': {
+        const target = typeof m.to === 'string' ? users.get(m.to.trim().toLowerCase()) : null;
+        if (g) return send(ws, { t: 'error', error: 'Tu es déjà en partie.' });
+        if (!target || target.ws.readyState !== 1) return send(ws, { t: 'error', error: 'Ce joueur n\'est pas connecté aux échecs.' });
+        if (target.key === user.key) return send(ws, { t: 'error', error: 'Tu ne peux pas te défier toi-même.' });
+        if (target.game) return send(ws, { t: 'error', error: 'Ce joueur est déjà en partie.' });
+        user.queuedAt = 0;
+        challenges.set(`${user.key}>${target.key}`, { from: user.key, to: target.key, expires: Date.now() + CHALLENGE_MS });
+        send(ws, { t: 'challenge_sent', to: target.pseudo });
+        sendUser(target, { t: 'challenge_in', from: user.pseudo, elo: user.elo });
+        break;
+      }
+      case 'challenge_cancel': {
+        for (const [k, c] of challenges) if (c.from === user.key) { challenges.delete(k); sendUser(users.get(c.to), { t: 'challenge_cancel', from: user.pseudo }); }
+        send(ws, { t: 'challenge_end', to: '', why: 'annulé' }); break;
+      }
+      case 'challenge_accept': case 'challenge_decline': {
+        const from = typeof m.from === 'string' ? users.get(m.from.trim().toLowerCase()) : null;
+        const c = from && challenges.get(`${from.key}>${user.key}`);
+        if (!c) return send(ws, { t: 'error', error: 'Ce défi n\'existe plus.' });
+        challenges.delete(`${from.key}>${user.key}`);
+        if (m.t === 'challenge_decline') return sendUser(from, { t: 'challenge_end', to: user.pseudo, why: 'refusé' });
+        if (g || from.game) return send(ws, { t: 'error', error: 'Impossible : une partie est déjà en cours.' });
+        startGame(from, user);
+        break;
+      }
+      case 'move': {
+        if (!g) return;
+        const err = applyMove(g, user, m);
+        if (err) send(ws, { t: 'illegal', error: err, fen: g.chess.fen() });
+        break;
+      }
+      case 'resign': {
+        if (!g) return;
+        const side = colorOf(g, user);
+        if (g.plies < 2) endGame(g, '*', 'partie annulée');
+        else endGame(g, side === 'w' ? '0-1' : '1-0', 'abandon');
+        break;
+      }
+      case 'draw_offer': {
+        if (!g || g.plies < 2) return;
+        const side = colorOf(g, user);
+        g.drawOffer = side;
+        sendUser(users.get(side === 'w' ? g.black.key : g.white.key), { t: 'draw_offer', id: g.id });
+        send(ws, { t: 'draw_sent' }); break;
+      }
+      case 'draw_accept': {
+        if (!g || !g.drawOffer || g.drawOffer === colorOf(g, user)) return;
+        endGame(g, '1/2-1/2', 'accord mutuel'); break;
+      }
+      case 'draw_decline': {
+        if (!g || !g.drawOffer || g.drawOffer === colorOf(g, user)) return;
+        g.drawOffer = null;
+        for (const k of [g.white.key, g.black.key]) sendUser(users.get(k), { t: 'draw_declined' });
+        break;
+      }
+      case 'leaderboard': send(ws, { t: 'leaderboard', rows: await getLeaderboard() }); break;
+      case 'history': {
+        const who = typeof m.pseudo === 'string' && m.pseudo ? m.pseudo.slice(0, 16) : user.pseudo;
+        try { send(ws, { t: 'history', pseudo: who, rows: await store.history(who, 30) }); } catch (e) { send(ws, { t: 'error', error: 'Historique indisponible.' }); }
+        break;
+      }
+      case 'me': {
+        try { const info = await store.getPlayer(user.pseudo); user.elo = info.elo; send(ws, { t: 'me', me: info }); } catch (e) { /* ignore */ }
+        break;
+      }
+      default: break;
+    }
+  });
+
+  ws.on('close', () => {
+    clearTimeout(timer);
+    if (!user) return;
+    const cur = users.get(user.key);
+    if (cur && cur.ws === ws) {
+      cur.queuedAt = 0;
+      for (const [k, c] of challenges) if (c.from === cur.key || c.to === cur.key) challenges.delete(k);
+      if (!cur.game) users.delete(cur.key); // en partie : on garde la place pour la reconnexion
+    }
+  });
+});
+
+setInterval(() => { for (const ws of wss.clients) { if (!ws.isAlive) { ws.terminate(); continue; } ws.isAlive = false; try { ws.ping(); } catch (e) { /* ok */ } } }, 25000);
+
+if (require.main === module) {
+  server.listen(PORT, () => console.log(`Sovereign Chess : port ${PORT}, stockage = ${store.name}, secret ${AUTH_SECRET ? 'ok' : 'MANQUANT'}`));
+}
+module.exports = { server, verifyToken, eloUpdate };
