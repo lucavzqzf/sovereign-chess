@@ -16,7 +16,7 @@ const AUTH_SECRET = process.env.AUTH_SECRET || '';
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
 const SUPABASE_KEY = process.env.SUPABASE_KEY || '';
 const START_MS = parseInt(process.env.CLOCK_MS || String(10 * 60 * 1000), 10); // 10 minutes
-const MODES = { bullet: { ms: 60000, label: 'Bullet' }, blitz: { ms: 180000, label: 'Blitz' }, rapid: { ms: START_MS, label: 'Rapide' }, random: { ms: START_MS, label: 'Aléatoire' } };
+const MODES = { bullet: { ms: 60000, label: 'Bullet' }, blitz: { ms: 180000, label: 'Blitz' }, rapid: { ms: START_MS, label: 'Rapide' }, random: { ms: START_MS, label: 'Aléatoire' }, bot: { ms: 0, label: 'Ordinateur' } };
 const modeOf = (m) => (typeof m === 'string' && MODES[m] ? m : 'rapid');
 function randomFen() {
   const bag = ['k', 'q', 'r', 'r', 'b', 'b', 'n', 'n', 'p', 'p', 'p', 'p', 'p', 'p', 'p', 'p'];
@@ -150,6 +150,7 @@ function hasMatingMaterial(chess, color) {
 }
 
 function clocksNow(g) {
+  if (g.bot) return { w: 0, b: 0 };
   const c = { w: g.clocks.w, b: g.clocks.b };
   if (g.status === 'playing' && g.plies >= 2) c[g.chess.turn()] = Math.max(0, c[g.chess.turn()] - (Date.now() - g.lastTick));
   return c;
@@ -157,7 +158,7 @@ function clocksNow(g) {
 
 function gameState(g, color) {
   return {
-    t: 'game', id: g.id, color, mode: g.mode, startFen: g.startFen, startMs: MODES[g.mode].ms, fen: g.chess.fen(),
+    t: 'game', id: g.id, color, mode: g.mode, bot: !!g.bot, startFen: g.startFen, startMs: MODES[g.mode].ms, fen: g.chess.fen(),
     white: { pseudo: g.white.pseudo, elo: g.white.elo }, black: { pseudo: g.black.pseudo, elo: g.black.elo },
     moves: g.sans, clocks: clocksNow(g), turn: g.chess.turn(), plies: g.plies,
     last: g.lastMove, chat: g.chatP.slice(-50), drawOffer: g.drawOffer, abortMs: g.plies < 2 ? Math.max(0, g.abortAt - Date.now()) : 0,
@@ -226,6 +227,23 @@ async function endGame(g, result, reason) {
   leaderboardCache.at = 0;
 }
 
+function finishBot(g, result, reason) {
+  if (g.status !== 'playing') return;
+  g.status = 'over'; games.delete(g.id);
+  const ow = users.get(g.owner); if (ow && ow.botGame === g.id) { ow.botGame = 0; if (!ow.game && (!ow.ws || ow.ws.readyState !== 1)) users.delete(ow.key); }
+  const base = { t: 'spec_over', id: g.id, result, reason, fen: g.chess.fen(), moves: g.sans };
+  for (const s of specUsers(g)) { s.watch = 0; sendUser(s, base); }
+  g.specs.clear();
+}
+function botResync(g) { for (const s of specUsers(g)) sendUser(s, { ...gameState(g, null), t: 'spec_start', chatS: g.chatS.slice(-50), specs: g.specs.size }); }
+function botCheckEnd(g) {
+  const c = g.chess;
+  if (c.isCheckmate()) finishBot(g, c.turn() === 'w' ? '0-1' : '1-0', 'mat');
+  else if (c.isStalemate()) finishBot(g, '1/2-1/2', 'pat');
+  else if (c.isThreefoldRepetition()) finishBot(g, '1/2-1/2', 'répétition');
+  else if (c.isInsufficientMaterial()) finishBot(g, '1/2-1/2', 'matériel insuffisant');
+  else if (c.isDrawByFiftyMoves()) finishBot(g, '1/2-1/2', 'règle des 50 coups');
+}
 function applyMove(g, u, m) {
   if (g.status !== 'playing') return 'Partie terminée';
   const side = colorOf(g, u);
@@ -265,6 +283,12 @@ setInterval(() => {
   const now = Date.now();
   for (const g of [...games.values()]) {
     if (g.status !== 'playing') continue;
+    if (g.bot) { // partie contre l'ordinateur jouée dans le navigateur : on la relaie aux spectateurs
+      const ow = users.get(g.owner); const on = ow && ow.ws && ow.ws.readyState === 1;
+      if (on) g.discAt = 0; else if (!g.discAt) g.discAt = now;
+      if ((g.discAt && now - g.discAt > 30000) || now - g.lastAct > 3 * 3600 * 1000) finishBot(g, '*', 'abandon');
+      continue;
+    }
     const turn = g.chess.turn();
     if (g.plies < 2) {
       if (now > g.abortAt) endGame(g, '*', 'aucun coup joué');
@@ -353,7 +377,7 @@ wss.on('connection', (ws) => {
       const old = users.get(key);
       if (old && old.ws !== ws) { send(old.ws, { t: 'replaced' }); try { old.ws.close(4002, 'replaced'); } catch (e) { /* ok */ } }
       if (old && old.watch) leaveWatch(old);
-      user = { key, pseudo: info.pseudo, ws, elo: info.elo, game: old ? old.game : 0, queuedAt: 0, bucket: 20, bucketAt: Date.now(), watch: 0, chatAt: 0, queueMode: 'rapid' };
+      user = { key, pseudo: info.pseudo, ws, elo: info.elo, game: old ? old.game : 0, queuedAt: 0, bucket: 20, bucketAt: Date.now(), watch: 0, chatAt: 0, queueMode: 'rapid', botGame: old ? old.botGame || 0 : 0 };
       users.set(key, user);
       send(ws, { t: 'auth_ok', me: info });
       const g = user.game && games.get(user.game);
@@ -449,7 +473,7 @@ wss.on('connection', (ws) => {
         break;
       }
       case 'games_list': {
-        const rows = [...games.values()].filter((x) => x.status === 'playing').map((x) => ({ id: x.id, white: { pseudo: x.white.pseudo, elo: x.white.elo }, black: { pseudo: x.black.pseudo, elo: x.black.elo }, plies: x.plies, mode: x.mode, specs: x.specs.size }));
+        const rows = [...games.values()].filter((x) => x.status === 'playing').map((x) => ({ id: x.id, white: { pseudo: x.white.pseudo, elo: x.white.elo }, black: { pseudo: x.black.pseudo, elo: x.black.elo }, plies: x.plies, mode: x.mode, bot: !!x.bot, specs: x.specs.size }));
         rows.sort((p, q) => (q.white.elo + q.black.elo) - (p.white.elo + p.black.elo));
         send(ws, { t: 'games', rows }); break;
       }
@@ -462,6 +486,36 @@ wss.on('connection', (ws) => {
         pushSpecCount(wg); break;
       }
       case 'unspectate': leaveWatch(user); break;
+      case 'bot_start': {
+        if (g) return;
+        const cur = user.botGame && games.get(user.botGame);
+        if (cur && cur.status === 'playing' && Number(m.id) === cur.id) { cur.lastAct = Date.now(); cur.discAt = 0; send(ws, { t: 'bot_ok', id: cur.id }); break; }
+        if (cur) finishBot(cur, '*', 'nouvelle partie');
+        leaveWatch(user); user.queuedAt = 0;
+        const elo = Math.max(100, Math.min(3200, Math.round(Number(m.elo)) || 1000)); const col = m.color === 'b' ? 'b' : 'w';
+        const me = { key: user.key, pseudo: user.pseudo, elo: user.elo }; const id = nextGameId++; const bot = { key: 'bot:' + id, pseudo: 'Ordinateur', elo };
+        const bg = { id, status: 'playing', bot: true, owner: user.key, startFen: undefined, chess: new Chess(), white: col === 'w' ? me : bot, black: col === 'w' ? bot : me, mode: 'bot', clocks: { w: 0, b: 0 }, lastTick: Date.now(), plies: 0, sans: [], lastMove: null, drawOffer: null, specs: new Set(), chatP: [], chatS: [], abortAt: 0, disc: { w: 0, b: 0 }, started: new Date(), lastAct: Date.now(), discAt: 0 };
+        if (Array.isArray(m.moves)) for (const s of m.moves.slice(0, 600)) { try { const mv = bg.chess.move(String(s)); bg.plies++; bg.sans.push(mv.san); bg.lastMove = { from: mv.from, to: mv.to }; } catch (e) { break; } }
+        games.set(id, bg); user.botGame = id; send(ws, { t: 'bot_ok', id }); break;
+      }
+      case 'bot_move': {
+        const bg = user.botGame && games.get(user.botGame); if (!bg || bg.status !== 'playing') return;
+        let mv; try { mv = bg.chess.move({ from: String(m.from), to: String(m.to), promotion: typeof m.promotion === 'string' ? m.promotion : undefined }); } catch (e) { mv = null; }
+        if (!mv) return;
+        bg.plies++; bg.sans.push(mv.san); bg.lastMove = { from: mv.from, to: mv.to }; bg.lastAct = Date.now();
+        const payload = { t: 'spec_move', id: bg.id, san: mv.san, from: mv.from, to: mv.to, fen: bg.chess.fen(), clocks: { w: 0, b: 0 }, turn: bg.chess.turn(), plies: bg.plies, flags: mv.flags };
+        for (const s of specUsers(bg)) sendUser(s, payload);
+        botCheckEnd(bg); break;
+      }
+      case 'bot_undo': {
+        const bg = user.botGame && games.get(user.botGame); if (!bg || bg.plies < 2) return;
+        try { bg.chess.undo(); bg.chess.undo(); } catch (e) { return; }
+        bg.sans.splice(-2); bg.plies -= 2; const h = bg.chess.history({ verbose: true }); bg.lastMove = h.length ? { from: h[h.length - 1].from, to: h[h.length - 1].to } : null; bg.lastAct = Date.now(); botResync(bg); break;
+      }
+      case 'bot_end': {
+        const bg = user.botGame && games.get(user.botGame); if (!bg) return;
+        const r = ['1-0', '0-1', '1/2-1/2'].includes(m.result) ? m.result : '*'; finishBot(bg, r, String(m.reason || 'fin').slice(0, 40)); break;
+      }
       case 'leaderboard': send(ws, { t: 'leaderboard', rows: await getLeaderboard() }); break;
       case 'history': {
         const who = typeof m.pseudo === 'string' && m.pseudo ? m.pseudo.slice(0, 16) : user.pseudo;
@@ -483,7 +537,7 @@ wss.on('connection', (ws) => {
     if (cur && cur.ws === ws) {
       cur.queuedAt = 0; leaveWatch(cur);
       for (const [k, c] of challenges) if (c.from === cur.key || c.to === cur.key) challenges.delete(k);
-      if (!cur.game) users.delete(cur.key); // en partie : on garde la place pour la reconnexion
+      if (!cur.game && !cur.botGame) users.delete(cur.key); // en partie : on garde la place pour la reconnexion
     }
   });
 });
