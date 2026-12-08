@@ -189,6 +189,70 @@ function cleanChat(t) { return typeof t === 'string' ? t.replace(/[\u0000-\u001f
 function addChat(list, msg) { list.push(msg); if (list.length > 100) list.shift(); }
 const colorOf = (g, u) => (g.white.key === u.key ? 'w' : g.black.key === u.key ? 'b' : null);
 
+// ---------------------------------------------------------------- Tournois (en mémoire, parties non classées)
+const tournaments = new Map(); // id -> tournoi
+let nextTourId = 1;
+const TOUR_NEXT_MS = 8000; // pause entre deux rondes
+function tourPublic(t) {
+  return {
+    id: t.id, name: t.name, mode: t.mode, modeLabel: MODES[t.mode].label, host: t.hostName, hostKey: t.host, status: t.status, round: t.round, rounds: t.rounds, n: t.players.size,
+    players: [...t.players.values()].map((p) => ({ pseudo: p.pseudo, elo: p.elo, pts: p.pts })).sort((a, b) => b.pts - a.pts || b.elo - a.elo),
+    pairings: t.pairings.map((p) => ({ w: p.w, b: p.b, result: p.result, bye: !!p.bye })),
+    nextIn: t.nextAt ? Math.max(0, t.nextAt - Date.now()) : 0,
+  };
+}
+const tourRows = () => [...tournaments.values()].filter((t) => t.status === 'open' || t.status === 'running').map((t) => ({ id: t.id, name: t.name, mode: t.mode, modeLabel: MODES[t.mode].label, host: t.hostName, status: t.status, n: t.players.size }));
+function tourPush(t) { const s = { t: 'tour_state', tour: tourPublic(t) }; for (const k of t.players.keys()) sendUser(users.get(k), s); }
+function tourOf(key) { // tournoi en cours (ou terminé depuis moins de 10 min) auquel ce joueur participe
+  let best = null;
+  for (const t of tournaments.values()) {
+    if (!t.players.has(key)) continue;
+    if (t.status === 'done' && Date.now() - t.doneAt > 600000) continue;
+    if (!best || t.id > best.id) best = t;
+  }
+  return best;
+}
+const tourBusy = (key) => { const t = tourOf(key); return !!(t && t.status !== 'done'); };
+function tourFinish(t) { t.status = 'done'; t.doneAt = Date.now(); t.nextAt = 0; tourPush(t); }
+function tourRound(t) {
+  const present = [...t.players.values()].filter((p) => { const u = users.get(p.key); return u && u.ws && u.ws.readyState === 1 && !u.game; });
+  if (present.length < 2) { tourFinish(t); return; }
+  t.round++; t.pairings = []; t.nextAt = 0;
+  const arr = present.map((p) => ({ p, r: Math.random() })).sort((x, y) => y.p.pts - x.p.pts || x.r - y.r).map((x) => x.p);
+  if (arr.length % 2) { // nombre impair : le moins bien classé qui n'a pas encore eu de repos passe son tour (1 point)
+    let i = arr.length - 1; while (i > 0 && arr[i].bye) i--;
+    const [b] = arr.splice(i, 1); b.bye = true; b.pts += 1; t.pairings.push({ w: b.pseudo, b: null, bye: true, result: '1-0' });
+  }
+  while (arr.length) {
+    const a = arr.shift(); let j = arr.findIndex((q) => !a.opps.has(q.key)); if (j < 0) j = 0;
+    const [b] = arr.splice(j, 1); a.opps.add(b.key); b.opps.add(a.key);
+    const g = startGame(users.get(a.key), users.get(b.key), t.mode); g.tid = t.id;
+    t.pairings.push({ w: g.white.pseudo, b: g.black.pseudo, result: null, gid: g.id });
+  }
+  if (t.pairings.every((p) => p.result)) { tourFinish(t); return; }
+  tourPush(t);
+}
+function tourGameEnded(g, result) {
+  const t = tournaments.get(g.tid); if (!t || t.status !== 'running') return;
+  const pr = t.pairings.find((p) => p.gid === g.id); if (!pr || pr.result) return;
+  pr.result = result === '*' ? '0-0' : result;
+  const pts = result === '1-0' ? [1, 0] : result === '0-1' ? [0, 1] : result === '1/2-1/2' ? [0.5, 0.5] : [0, 0];
+  const W = t.players.get(g.white.key), B = t.players.get(g.black.key);
+  if (W) W.pts += pts[0];
+  if (B) B.pts += pts[1];
+  if (t.pairings.every((p) => p.result)) {
+    if (t.round >= t.rounds) tourFinish(t);
+    else { t.nextAt = Date.now() + TOUR_NEXT_MS; setTimeout(() => { if (t.status === 'running') tourRound(t); }, TOUR_NEXT_MS); }
+  }
+  tourPush(t);
+}
+setInterval(() => { // ménage
+  const now = Date.now();
+  for (const [id, t] of tournaments) {
+    if ((t.status === 'open' && now - t.created > 2 * 3600000) || (t.status === 'running' && now - t.created > 5 * 3600000) || (t.status === 'done' && now - t.doneAt > 1800000)) tournaments.delete(id);
+  }
+}, 60000);
+
 async function endGame(g, result, reason) {
   if (g.status !== 'playing') return;
   g.status = 'over';
@@ -196,8 +260,13 @@ async function endGame(g, result, reason) {
   const users2 = [users.get(g.white.key), users.get(g.black.key)];
   for (const u of users2) if (u) { u.game = 0; if (u.ws.readyState !== 1) users.delete(u.key); }
   const base = { t: 'over', id: g.id, result, reason, fen: g.chess.fen(), moves: g.sans };
+  if (g.tid) tourGameEnded(g, result);
   for (const s of specUsers(g)) { s.watch = 0; sendUser(s, { ...base, t: 'spec_over' }); }
   g.specs.clear();
+  if (g.tid && result !== '*') { // partie de tournoi : non classée (pas d'Elo)
+    for (const u of users2) sendUser(u, { ...base, saved: false, elo: u ? u.elo : 0, delta: 0 });
+    return;
+  }
   // Abandon avant que chacun ait joué : partie annulée, pas d'Elo
   if (result === '*') {
     for (const u of users2) sendUser(u, { ...base, aborted: true });
@@ -380,6 +449,7 @@ wss.on('connection', (ws) => {
       user = { key, pseudo: info.pseudo, ws, elo: info.elo, game: old ? old.game : 0, queuedAt: 0, bucket: 20, bucketAt: Date.now(), watch: 0, chatAt: 0, queueMode: 'rapid', botGame: old ? old.botGame || 0 : 0 };
       users.set(key, user);
       send(ws, { t: 'auth_ok', me: info });
+      { const tt = tourOf(key); if (tt) sendUser(user, { t: 'tour_state', tour: tourPublic(tt) }); }
       const g = user.game && games.get(user.game);
       if (g) { sendUser(user, gameState(g, colorOf(g, user))); g.disc[colorOf(g, user)] = 0; } else user.game = 0;
       return;
@@ -397,6 +467,38 @@ wss.on('connection', (ws) => {
       case 'queue_join':
         if (g) return send(ws, { t: 'error', error: 'Tu es déjà en partie.' });
         leaveWatch(user); user.queueMode = modeOf(m.mode); user.queuedAt = Date.now(); send(ws, { t: 'queue', state: 'searching', mode: user.queueMode, range: 100, waited: 0 }); break;
+      case 'tour_list': { const tt = tourOf(user.key); send(ws, { t: 'tour_list', rows: tourRows(), mine: tt ? tourPublic(tt) : null }); break; }
+      case 'tour_create': {
+        if (tourBusy(user.key)) return send(ws, { t: 'error', error: 'Tu es déjà inscrit à un tournoi.' });
+        const t = { id: nextTourId++, name: cleanChat(m.name).slice(0, 30) || 'Tournoi de ' + user.pseudo, mode: modeOf(m.mode), host: user.key, hostName: user.pseudo, status: 'open', round: 0, rounds: 0, players: new Map(), pairings: [], nextAt: 0, created: Date.now() };
+        t.players.set(user.key, { key: user.key, pseudo: user.pseudo, elo: user.elo, pts: 0, bye: false, opps: new Set() });
+        tournaments.set(t.id, t); tourPush(t); break;
+      }
+      case 'tour_join': {
+        const t = tournaments.get(Number(m.id));
+        if (!t || t.status !== 'open') return send(ws, { t: 'error', error: 'Ce tournoi n\'accepte plus d\'inscriptions.' });
+        if (tourBusy(user.key)) return send(ws, { t: 'error', error: 'Tu es déjà inscrit à un tournoi.' });
+        if (t.players.size >= 64) return send(ws, { t: 'error', error: 'Tournoi complet (64 joueurs).' });
+        t.players.set(user.key, { key: user.key, pseudo: user.pseudo, elo: user.elo, pts: 0, bye: false, opps: new Set() });
+        tourPush(t); break;
+      }
+      case 'tour_leave': {
+        const t = tourOf(user.key); if (!t) { send(ws, { t: 'tour_state', tour: null }); return; }
+        if (t.status === 'open') {
+          if (t.host === user.key) { const ks = [...t.players.keys()]; tournaments.delete(t.id); for (const k of ks) sendUser(users.get(k), { t: 'tour_state', tour: null, why: 'annulé par l\'organisateur' }); }
+          else { t.players.delete(user.key); send(ws, { t: 'tour_state', tour: null }); tourPush(t); }
+        } else send(ws, { t: 'tour_state', tour: null });
+        break;
+      }
+      case 'tour_start': {
+        const t = tourOf(user.key);
+        if (!t || t.host !== user.key || t.status !== 'open') return send(ws, { t: 'error', error: 'Impossible de lancer ce tournoi.' });
+        for (const [k] of [...t.players]) { const u = users.get(k); if (!u || !u.ws || u.ws.readyState !== 1 || u.game) t.players.delete(k); } // absents ou déjà en partie : retirés
+        const n = t.players.size;
+        if (n < 2) { tourPush(t); return send(ws, { t: 'error', error: 'Il faut au moins 2 joueurs connectés (et libres) pour lancer.' }); }
+        t.rounds = n <= 2 ? 1 : n <= 4 ? n - 1 : Math.min(6, Math.ceil(Math.log2(n)) + 1);
+        t.status = 'running'; t.created = Date.now(); tourRound(t); break;
+      }
       case 'queue_leave': user.queuedAt = 0; send(ws, { t: 'queue', state: 'idle' }); break;
       case 'challenge': {
         const target = typeof m.to === 'string' ? users.get(m.to.trim().toLowerCase()) : null;
