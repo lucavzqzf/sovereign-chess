@@ -193,6 +193,7 @@ const colorOf = (g, u) => (g.white.key === u.key ? 'w' : g.black.key === u.key ?
 const tournaments = new Map(); // id -> tournoi
 let nextTourId = 1;
 const TOUR_NEXT_MS = 8000; // pause entre deux rondes
+let champion = ''; // pseudo du dernier vainqueur de tournoi (en mémoire : repart à zéro si le serveur redémarre)
 const REACTS = ['👍', '👏', '😮', '😂', '🔥', '😢', '❤️', '🤯', '🎉', '♟️']; // réactions autorisées des spectateurs
 function tourPublic(t) {
   return {
@@ -214,7 +215,11 @@ function tourOf(key) { // tournoi en cours (ou terminé depuis moins de 10 min) 
   return best;
 }
 const tourBusy = (key) => { const t = tourOf(key); return !!(t && t.status !== 'done'); };
-function tourFinish(t) { t.status = 'done'; t.doneAt = Date.now(); t.nextAt = 0; tourPush(t); }
+function tourFinish(t) {
+  t.status = 'done'; t.doneAt = Date.now(); t.nextAt = 0; tourPush(t);
+  const top = [...t.players.values()].sort((a, b) => b.pts - a.pts || b.elo - a.elo)[0];
+  if (top && top.pts > 0) { champion = top.pseudo; for (const u of users.values()) sendUser(u, { t: 'champ', champ: champion }); } // la couronne passe au nouveau vainqueur
+}
 function tourRound(t) {
   const present = [...t.players.values()].filter((p) => { const u = users.get(p.key); return u && u.ws && u.ws.readyState === 1 && !u.game; });
   if (present.length < 2) { tourFinish(t); return; }
@@ -450,6 +455,7 @@ wss.on('connection', (ws) => {
       user = { key, pseudo: info.pseudo, ws, elo: info.elo, game: old ? old.game : 0, queuedAt: 0, bucket: 20, bucketAt: Date.now(), watch: 0, chatAt: 0, queueMode: 'rapid', botGame: old ? old.botGame || 0 : 0 };
       users.set(key, user);
       send(ws, { t: 'auth_ok', me: info });
+      send(ws, { t: 'champ', champ: champion });
       { const tt = tourOf(key); if (tt) sendUser(user, { t: 'tour_state', tour: tourPublic(tt) }); }
       const g = user.game && games.get(user.game);
       if (g) { sendUser(user, gameState(g, colorOf(g, user))); g.disc[colorOf(g, user)] = 0; } else user.game = 0;
