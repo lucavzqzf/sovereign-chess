@@ -360,7 +360,7 @@ setInterval(() => {
     }
     const turn = g.chess.turn();
     if (g.plies < 2) {
-      if (now > g.abortAt) endGame(g, '*', 'aucun coup joué');
+      if (now > g.abortAt) { if (g.tid) endGame(g, g.chess.turn() === 'w' ? '0-1' : '1-0', 'forfait (aucun coup en 30 s)'); else endGame(g, '*', 'aucun coup joué'); }
       continue;
     }
     if (g.clocks[turn] - (now - g.lastTick) <= 0) { g.clocks[turn] = 0; finishTimeout(g, turn); continue; }
@@ -536,8 +536,8 @@ wss.on('connection', (ws) => {
       case 'resign': {
         if (!g) return;
         const side = colorOf(g, user);
-        if (g.plies < 2) endGame(g, '*', 'partie annulée');
-        else endGame(g, side === 'w' ? '0-1' : '1-0', 'abandon');
+        if (g.plies < 2 && !g.tid) endGame(g, '*', 'partie annulée');
+        else endGame(g, side === 'w' ? '0-1' : '1-0', g.plies < 2 ? 'forfait' : 'abandon');
         break;
       }
       case 'draw_offer': {
