@@ -193,6 +193,7 @@ const colorOf = (g, u) => (g.white.key === u.key ? 'w' : g.black.key === u.key ?
 const tournaments = new Map(); // id -> tournoi
 let nextTourId = 1;
 const TOUR_NEXT_MS = 8000; // pause entre deux rondes
+const REACTS = ['👍', '👏', '😮', '😂', '🔥', '😢', '❤️', '🤯', '🎉', '♟️']; // réactions autorisées des spectateurs
 function tourPublic(t) {
   return {
     id: t.id, name: t.name, mode: t.mode, modeLabel: MODES[t.mode].label, host: t.hostName, hostKey: t.host, status: t.status, round: t.round, rounds: t.rounds, n: t.players.size,
@@ -572,6 +573,16 @@ wss.on('connection', (ws) => {
           addChat(target.chatS, msg);
           for (const s of specUsers(target)) sendUser(s, msg); // les joueurs ne voient jamais ce chat
         }
+        break;
+      }
+      case 'react': { // réaction emoji d'un spectateur, visible par les joueurs et tous les spectateurs
+        const target = user.watch ? games.get(user.watch) : null;
+        if (!target || typeof m.emoji !== 'string' || !REACTS.includes(m.emoji)) return;
+        if (now - (user.reactAt || 0) < 1000) return;
+        user.reactAt = now;
+        const rmsg = { t: 'react', id: target.id, from: user.pseudo, emoji: m.emoji };
+        for (const k of new Set([target.white.key, target.black.key, target.owner].filter(Boolean))) sendUser(users.get(k), rmsg);
+        for (const sp of specUsers(target)) sendUser(sp, rmsg);
         break;
       }
       case 'games_list': {
