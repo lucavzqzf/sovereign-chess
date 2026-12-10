@@ -197,13 +197,14 @@ let champion = ''; // pseudo du dernier vainqueur de tournoi (en mémoire : repa
 const REACTS = ['👍', '👏', '😮', '😂', '🔥', '😢', '❤️', '🤯', '🎉', '♟️']; // réactions autorisées des spectateurs
 function tourPublic(t) {
   return {
-    id: t.id, name: t.name, mode: t.mode, modeLabel: MODES[t.mode].label, host: t.hostName, hostKey: t.host, status: t.status, round: t.round, rounds: t.rounds, n: t.players.size,
-    players: [...t.players.values()].map((p) => ({ pseudo: p.pseudo, elo: p.elo, pts: p.pts })).sort((a, b) => b.pts - a.pts || b.elo - a.elo),
+    id: t.id, name: t.name, mode: t.mode, modeLabel: MODES[t.mode].label, host: t.hostName, hostKey: t.host, status: t.status, fmt: t.fmt, round: t.round, rounds: t.rounds, n: t.players.size, winner: t.winner || '',
+    players: [...t.players.values()].map((p) => ({ pseudo: p.pseudo, elo: p.elo, pts: p.pts, st: p.st || '' })).sort((a, b) => (t.fmt === 'rondes' ? 0 : ('WL'.includes(a.st) ? 0 : 1) - ('WL'.includes(b.st) ? 0 : 1)) || b.pts - a.pts || b.elo - a.elo),
+    phases: (t.phases || []).map((ph) => ({ n: ph.n, matches: ph.matches.map((m) => ({ br: m.br, a: m.a, b: m.b, res: m.result, win: m.win || '', bye: !!m.bye, f: m.f || 0, draws: m.draws || 0 })) })),
     pairings: t.pairings.map((p) => ({ w: p.w, b: p.b, result: p.result, bye: !!p.bye })),
     nextIn: t.nextAt ? Math.max(0, t.nextAt - Date.now()) : 0,
   };
 }
-const tourRows = () => [...tournaments.values()].filter((t) => t.status === 'open' || t.status === 'running').map((t) => ({ id: t.id, name: t.name, mode: t.mode, modeLabel: MODES[t.mode].label, host: t.hostName, status: t.status, n: t.players.size }));
+const tourRows = () => [...tournaments.values()].filter((t) => t.status === 'open' || t.status === 'running').map((t) => ({ id: t.id, name: t.name, mode: t.mode, modeLabel: MODES[t.mode].label, fmt: t.fmt, host: t.hostName, status: t.status, n: t.players.size }));
 function tourPush(t) { const s = { t: 'tour_state', tour: tourPublic(t) }; for (const k of t.players.keys()) sendUser(users.get(k), s); }
 function tourOf(key) { // tournoi en cours (ou terminé depuis moins de 10 min) auquel ce joueur participe
   let best = null;
@@ -217,7 +218,7 @@ function tourOf(key) { // tournoi en cours (ou terminé depuis moins de 10 min) 
 const tourBusy = (key) => { const t = tourOf(key); return !!(t && t.status !== 'done'); };
 function tourFinish(t) {
   t.status = 'done'; t.doneAt = Date.now(); t.nextAt = 0; tourPush(t);
-  const top = [...t.players.values()].sort((a, b) => b.pts - a.pts || b.elo - a.elo)[0];
+  const top = t.fmt === 'rondes' ? [...t.players.values()].sort((a, b) => b.pts - a.pts || b.elo - a.elo)[0] : (t.winner ? { pseudo: t.winner, pts: 1 } : null);
   if (top && top.pts > 0) { champion = top.pseudo; for (const u of users.values()) sendUser(u, { t: 'champ', champ: champion }); } // la couronne passe au nouveau vainqueur
 }
 function tourRound(t) {
@@ -238,8 +239,74 @@ function tourRound(t) {
   if (t.pairings.every((p) => p.result)) { tourFinish(t); return; }
   tourPush(t);
 }
+// ---- Élimination directe / double élimination (« deuxième chance »)
+const tourHere = (k) => { const u = users.get(k); return !!(u && u.ws && u.ws.readyState === 1 && !u.game); };
+function elimStartMatch(t, m) { // lance (ou relance) la partie d'un match
+  const g = startGame(users.get(m.ak), users.get(m.bk), t.mode); g.tid = t.id; m.gid = g.id;
+}
+function elimWin(t, m, winKey) { // un match est décidé
+  const loseKey = winKey === m.ak ? m.bk : m.ak; const W = t.players.get(winKey), Lo = t.players.get(loseKey);
+  m.win = W.pseudo; m.result = m.result || (winKey === m.ak ? 'win-a' : 'win-b');
+  if (m.br === 'F') {
+    if (m.f === 2 || m.ak === winKey) { t.winner = W.pseudo; W.st = 'champ'; Lo.st = 'out'; }
+    else t.reset = true; // le joueur « repêché » gagne la 1re finale : finale à rejouer
+  } else if (m.br === 'W') Lo.st = t.fmt === 'double' ? 'L' : 'out';
+  else Lo.st = 'out';
+}
+function elimPair(t, ph, keys, br) {
+  const arr = keys.map((k) => ({ k, r: Math.random() })).sort((x, y) => x.r - y.r).map((x) => t.players.get(x.k));
+  if (arr.length % 2) { // nombre impair : un joueur attend (repos), de préférence quelqu'un qui n'en a pas eu
+    let i = arr.findIndex((p) => !p.restOnce); if (i < 0) i = 0;
+    const [b] = arr.splice(i, 1); b.restOnce = true; ph.matches.push({ br, a: b.pseudo, b: null, ak: b.key, bye: true, result: 'repos', win: b.pseudo });
+  }
+  while (arr.length) {
+    const a = arr.shift(), b = arr.shift();
+    const m = { br, a: a.pseudo, b: b.pseudo, ak: a.key, bk: b.key, result: null, win: '', draws: 0 };
+    ph.matches.push(m);
+    const ha = tourHere(a.key), hb = tourHere(b.key);
+    if (ha && hb) elimStartMatch(t, m);
+    else { m.result = 'forfait'; elimWin(t, m, ha ? a.key : hb ? b.key : (Math.random() < 0.5 ? a.key : b.key)); }
+  }
+}
+function elimPhase(t) {
+  if (t.status !== 'running') return;
+  const st = (c) => [...t.players.values()].filter((p) => p.st === c).map((p) => p.key);
+  const wk = st('W'), lk = st('L');
+  if (wk.length + lk.length === 0) { t.winner = ''; tourFinish(t); return; }
+  if (wk.length === 1 && lk.length === 0) { const p = t.players.get(wk[0]); t.winner = p.pseudo; p.st = 'champ'; tourFinish(t); return; }
+  t.round++; t.nextAt = 0; t.pairings = [];
+  const ph = { n: t.round, matches: [] }; t.phases.push(ph);
+  if (t.fmt === 'double' && wk.length === 1 && lk.length === 1) { // finale : le gagnant du tableau principal contre le meilleur « repêché »
+    const a = t.players.get(wk[0]), b = t.players.get(lk[0]);
+    const m = { br: 'F', f: t.reset ? 2 : 1, a: a.pseudo, b: b.pseudo, ak: a.key, bk: b.key, result: null, win: '', draws: 0 };
+    ph.matches.push(m);
+    const ha = tourHere(a.key), hb = tourHere(b.key);
+    if (ha && hb) elimStartMatch(t, m); else { m.result = 'forfait'; elimWin(t, m, ha ? a.key : hb ? b.key : a.key); }
+  } else {
+    if (wk.length >= 2) elimPair(t, ph, wk, 'W');
+    if (lk.length >= 2) elimPair(t, ph, lk, 'L');
+  }
+  elimCheck(t);
+}
+function elimCheck(t) { // fin de phase ? on enchaîne ; fin du tournoi ? on couronne
+  const ph = t.phases[t.phases.length - 1];
+  if (ph && ph.matches.every((m) => m.win)) {
+    if (t.winner) { tourFinish(t); return; }
+    t.nextAt = Date.now() + TOUR_NEXT_MS; setTimeout(() => { if (t.status === 'running') elimPhase(t); }, TOUR_NEXT_MS);
+  }
+  tourPush(t);
+}
+function elimEnded(t, g, result) {
+  const ph = t.phases[t.phases.length - 1]; const m = ph && ph.matches.find((x) => x.gid === g.id); if (!m || m.win) return;
+  if (result === '1-0' || result === '0-1') { m.result = result; elimWin(t, m, result === '1-0' ? g.white.key : g.black.key); elimCheck(t); return; }
+  m.draws = (m.draws || 0) + 1; // égalité : on rejoue (après 3 nulles, tirage au sort)
+  if (m.draws >= 3) { m.result = 'tirage'; elimWin(t, m, Math.random() < 0.5 ? m.ak : m.bk); elimCheck(t); return; }
+  m.result = null; tourPush(t);
+  setTimeout(() => { if (t.status !== 'running' || m.win) return; if (tourHere(m.ak) && tourHere(m.bk)) { elimStartMatch(t, m); tourPush(t); } else { elimWin(t, m, tourHere(m.ak) ? m.ak : tourHere(m.bk) ? m.bk : m.ak); elimCheck(t); } }, 4000);
+}
 function tourGameEnded(g, result) {
-  const t = tournaments.get(g.tid); if (!t || t.status !== 'running') return;
+  const t0 = tournaments.get(g.tid); if (t0 && t0.status === 'running' && t0.fmt !== 'rondes') return elimEnded(t0, g, result);
+  const t = t0; if (!t || t.status !== 'running') return;
   const pr = t.pairings.find((p) => p.gid === g.id); if (!pr || pr.result) return;
   pr.result = result === '*' ? '0-0' : result;
   const pts = result === '1-0' ? [1, 0] : result === '0-1' ? [0, 1] : result === '1/2-1/2' ? [0.5, 0.5] : [0, 0];
@@ -477,8 +544,8 @@ wss.on('connection', (ws) => {
       case 'tour_list': { const tt = tourOf(user.key); send(ws, { t: 'tour_list', rows: tourRows(), mine: tt ? tourPublic(tt) : null }); break; }
       case 'tour_create': {
         if (tourBusy(user.key)) return send(ws, { t: 'error', error: 'Tu es déjà inscrit à un tournoi.' });
-        const t = { id: nextTourId++, name: cleanChat(m.name).slice(0, 30) || 'Tournoi de ' + user.pseudo, mode: modeOf(m.mode), host: user.key, hostName: user.pseudo, status: 'open', round: 0, rounds: 0, players: new Map(), pairings: [], nextAt: 0, created: Date.now() };
-        t.players.set(user.key, { key: user.key, pseudo: user.pseudo, elo: user.elo, pts: 0, bye: false, opps: new Set() });
+        const t = { id: nextTourId++, name: cleanChat(m.name).slice(0, 30) || 'Tournoi de ' + user.pseudo, mode: modeOf(m.mode), fmt: ['single', 'double'].includes(m.fmt) ? m.fmt : 'rondes', phases: [], winner: '', reset: false, host: user.key, hostName: user.pseudo, status: 'open', round: 0, rounds: 0, players: new Map(), pairings: [], nextAt: 0, created: Date.now() };
+        t.players.set(user.key, { key: user.key, pseudo: user.pseudo, elo: user.elo, pts: 0, bye: false, opps: new Set(), st: '' });
         tournaments.set(t.id, t); tourPush(t); break;
       }
       case 'tour_join': {
@@ -486,7 +553,7 @@ wss.on('connection', (ws) => {
         if (!t || t.status !== 'open') return send(ws, { t: 'error', error: 'Ce tournoi n\'accepte plus d\'inscriptions.' });
         if (tourBusy(user.key)) return send(ws, { t: 'error', error: 'Tu es déjà inscrit à un tournoi.' });
         if (t.players.size >= 64) return send(ws, { t: 'error', error: 'Tournoi complet (64 joueurs).' });
-        t.players.set(user.key, { key: user.key, pseudo: user.pseudo, elo: user.elo, pts: 0, bye: false, opps: new Set() });
+        t.players.set(user.key, { key: user.key, pseudo: user.pseudo, elo: user.elo, pts: 0, bye: false, opps: new Set(), st: '' });
         tourPush(t); break;
       }
       case 'tour_leave': {
@@ -504,7 +571,9 @@ wss.on('connection', (ws) => {
         const n = t.players.size;
         if (n < 2) { tourPush(t); return send(ws, { t: 'error', error: 'Il faut au moins 2 joueurs connectés (et libres) pour lancer.' }); }
         t.rounds = n <= 2 ? 1 : n <= 4 ? n - 1 : Math.min(6, Math.ceil(Math.log2(n)) + 1);
-        t.status = 'running'; t.created = Date.now(); tourRound(t); break;
+        t.status = 'running'; t.created = Date.now();
+        if (t.fmt !== 'rondes') { t.rounds = 0; for (const p of t.players.values()) p.st = 'W'; elimPhase(t); } else tourRound(t);
+        break;
       }
       case 'queue_leave': user.queuedAt = 0; send(ws, { t: 'queue', state: 'idle' }); break;
       case 'challenge': {
