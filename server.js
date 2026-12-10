@@ -183,7 +183,7 @@ function startGame(a, b, mode = 'rapid') {
 }
 
 function specUsers(g) { return [...g.specs].map((k) => users.get(k)).filter(Boolean); }
-// ---- Jetons virtuels et paris des spectateurs (en mémoire : repart à zéro si le serveur redémarre)
+// ---- Jetons virtuels et paris des spectateurs (ouverts pendant les 4 premiers coups ; en mémoire : repart à zéro si le serveur redémarre)
 const tokens = new Map(); // clé du joueur -> jetons
 const TOK_START = 100, TOK_MIN = 20;
 const tokOf = (k) => (tokens.has(k) ? tokens.get(k) : TOK_START);
@@ -691,11 +691,11 @@ wss.on('connection', (ws) => {
       case 'bet': { // pari d'un spectateur : seulement avant que la partie ne démarre vraiment (moins de 2 coups)
         const target = user.watch ? games.get(user.watch) : null;
         if (!target || target.status !== 'playing' || target.bot) return send(ws, { t: 'error', error: 'Aucune partie à parier.' });
-        if (target.plies >= 2) return send(ws, { t: 'error', error: 'Paris fermés : la partie a déjà commencé.' });
+        if (target.plies >= 4) return send(ws, { t: 'error', error: 'Paris fermés : la partie a déjà commencé.' });
         if (!target.bets) target.bets = new Map();
         if (target.bets.has(user.key)) return send(ws, { t: 'error', error: 'Tu as déjà parié sur cette partie.' });
         const side = m.side === 'w' ? 'w' : m.side === 'b' ? 'b' : null; const amt = Math.floor(Number(m.amt));
-        if (!side || !(amt >= 1) || amt > 100) return send(ws, { t: 'error', error: 'Mise invalide.' });
+        if (!side || !(amt >= 1)) return send(ws, { t: 'error', error: 'Mise invalide.' });
         if (amt > tokOf(user.key)) return send(ws, { t: 'error', error: 'Pas assez de jetons.' });
         tokens.set(user.key, tokOf(user.key) - amt); target.bets.set(user.key, { side, amt });
         send(ws, { t: 'bet_ok', id: target.id, side, amt, tokens: tokOf(user.key) });
