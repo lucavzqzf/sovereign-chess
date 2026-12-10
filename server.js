@@ -161,7 +161,7 @@ function gameState(g, color) {
     t: 'game', id: g.id, color, mode: g.mode, bot: !!g.bot, bmode: g.bmode, startFen: g.startFen, startMs: MODES[g.mode].ms, fen: g.chess.fen(),
     white: { pseudo: g.white.pseudo, elo: g.white.elo }, black: { pseudo: g.black.pseudo, elo: g.black.elo },
     moves: g.sans, clocks: clocksNow(g), turn: g.chess.turn(), plies: g.plies,
-    last: g.lastMove, chat: g.chatP.slice(-50), drawOffer: g.drawOffer, abortMs: g.plies < 2 ? Math.max(0, g.abortAt - Date.now()) : 0,
+    last: g.lastMove, bets: betsPub(g), chat: g.chatP.slice(-50), drawOffer: g.drawOffer, abortMs: g.plies < 2 ? Math.max(0, g.abortAt - Date.now()) : 0,
   };
 }
 
@@ -183,6 +183,31 @@ function startGame(a, b, mode = 'rapid') {
 }
 
 function specUsers(g) { return [...g.specs].map((k) => users.get(k)).filter(Boolean); }
+// ---- Jetons virtuels et paris des spectateurs (en mémoire : repart à zéro si le serveur redémarre)
+const tokens = new Map(); // clé du joueur -> jetons
+const TOK_START = 100, TOK_MIN = 20;
+const tokOf = (k) => (tokens.has(k) ? tokens.get(k) : TOK_START);
+function betsPub(g) {
+  const o = { w: { n: 0, amt: 0 }, b: { n: 0, amt: 0 } };
+  if (g.bets) for (const b of g.bets.values()) { o[b.side].n++; o[b.side].amt += b.amt; }
+  return o;
+}
+function betsPush(g) {
+  const msg = { t: 'bets', id: g.id, ...betsPub(g) };
+  for (const k of new Set([g.white.key, g.black.key])) sendUser(users.get(k), msg);
+  for (const sp of specUsers(g)) sendUser(sp, msg);
+}
+function betPayout(g, result) { // partie finie : les gagnants se partagent la cagnotte ; nulle / personne n'a gagné : tout le monde est remboursé
+  if (!g.bets || !g.bets.size) return;
+  const win = result === '1-0' ? 'w' : result === '0-1' ? 'b' : null;
+  let pot = 0, sw = 0; for (const b of g.bets.values()) { pot += b.amt; if (b.side === win) sw += b.amt; }
+  const refund = !win || sw === 0;
+  for (const [k, b] of g.bets) {
+    const back = refund ? b.amt : b.side === win ? Math.floor((b.amt / sw) * pot) : 0;
+    tokens.set(k, tokOf(k) + back);
+    sendUser(users.get(k), { t: 'bet_result', id: g.id, bet: b.amt, back, refund, tokens: tokOf(k) });
+  }
+}
 function pushSpecCount(g) { const n = g.specs.size; for (const u of specUsers(g)) sendUser(u, { t: 'spec_count', id: g.id, n }); }
 function leaveWatch(u) { if (!u || !u.watch) return; const wg = games.get(u.watch); u.watch = 0; if (wg) { wg.specs.delete(u.key); pushSpecCount(wg); } }
 function cleanChat(t) { return typeof t === 'string' ? t.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200) : ''; }
@@ -333,6 +358,7 @@ async function endGame(g, result, reason) {
   const users2 = [users.get(g.white.key), users.get(g.black.key)];
   for (const u of users2) if (u) { u.game = 0; if (u.ws.readyState !== 1) users.delete(u.key); }
   const base = { t: 'over', id: g.id, result, reason, fen: g.chess.fen(), moves: g.sans };
+  betPayout(g, result);
   if (g.tid) tourGameEnded(g, result);
   for (const s of specUsers(g)) { s.watch = 0; sendUser(s, { ...base, t: 'spec_over' }); }
   g.specs.clear();
@@ -522,6 +548,8 @@ wss.on('connection', (ws) => {
       user = { key, pseudo: info.pseudo, ws, elo: info.elo, game: old ? old.game : 0, queuedAt: 0, bucket: 20, bucketAt: Date.now(), watch: 0, chatAt: 0, queueMode: 'rapid', botGame: old ? old.botGame || 0 : 0 };
       users.set(key, user);
       send(ws, { t: 'auth_ok', me: info });
+      if (tokOf(key) < TOK_MIN) tokens.set(key, TOK_MIN); // jamais à sec
+      send(ws, { t: 'tokens', tokens: tokOf(key) });
       send(ws, { t: 'champ', champ: champion });
       { const tt = tourOf(key); if (tt) sendUser(user, { t: 'tour_state', tour: tourPublic(tt) }); }
       const g = user.game && games.get(user.game);
@@ -637,7 +665,7 @@ wss.on('connection', (ws) => {
         const target = m.t === 'chat' ? g : (user.watch ? games.get(user.watch) : null);
         if (!target) return;
         const text = cleanChat(m.text); if (!text) return;
-        if (now - user.chatAt < 700) return send(ws, { t: 'error', error: 'Doucement : un message à la fois.' });
+        if (now - user.chatAt < 200) return send(ws, { t: 'error', error: 'Doucement : un message à la fois.' });
         user.chatAt = now;
         const msg = { t: 'chat', id: target.id, scope: m.t === 'chat' ? 'p' : 's', from: user.pseudo, text, ts: now };
         if (m.t === 'chat') {
@@ -653,12 +681,25 @@ wss.on('connection', (ws) => {
       case 'react': { // réaction emoji d'un spectateur, visible par les joueurs et tous les spectateurs
         const target = user.watch ? games.get(user.watch) : null;
         if (!target || typeof m.emoji !== 'string' || !REACTS.includes(m.emoji)) return;
-        if (now - (user.reactAt || 0) < 1000) return;
+        if (now - (user.reactAt || 0) < 120) return;
         user.reactAt = now;
         const rmsg = { t: 'react', id: target.id, from: user.pseudo, emoji: m.emoji };
         for (const k of new Set([target.white.key, target.black.key, target.owner].filter(Boolean))) sendUser(users.get(k), rmsg);
         for (const sp of specUsers(target)) sendUser(sp, rmsg);
         break;
+      }
+      case 'bet': { // pari d'un spectateur : seulement avant que la partie ne démarre vraiment (moins de 2 coups)
+        const target = user.watch ? games.get(user.watch) : null;
+        if (!target || target.status !== 'playing' || target.bot) return send(ws, { t: 'error', error: 'Aucune partie à parier.' });
+        if (target.plies >= 2) return send(ws, { t: 'error', error: 'Paris fermés : la partie a déjà commencé.' });
+        if (!target.bets) target.bets = new Map();
+        if (target.bets.has(user.key)) return send(ws, { t: 'error', error: 'Tu as déjà parié sur cette partie.' });
+        const side = m.side === 'w' ? 'w' : m.side === 'b' ? 'b' : null; const amt = Math.floor(Number(m.amt));
+        if (!side || !(amt >= 1) || amt > 100) return send(ws, { t: 'error', error: 'Mise invalide.' });
+        if (amt > tokOf(user.key)) return send(ws, { t: 'error', error: 'Pas assez de jetons.' });
+        tokens.set(user.key, tokOf(user.key) - amt); target.bets.set(user.key, { side, amt });
+        send(ws, { t: 'bet_ok', id: target.id, side, amt, tokens: tokOf(user.key) });
+        betsPush(target); break;
       }
       case 'games_list': {
         const rows = [...games.values()].filter((x) => x.status === 'playing').map((x) => ({ id: x.id, white: { pseudo: x.white.pseudo, elo: x.white.elo }, black: { pseudo: x.black.pseudo, elo: x.black.elo }, plies: x.plies, mode: x.mode, bot: !!x.bot, bmode: x.bmode, specs: x.specs.size }));
@@ -670,7 +711,7 @@ wss.on('connection', (ws) => {
         const wg = games.get(Number(m.id));
         if (!wg || wg.status !== 'playing') return send(ws, { t: 'error', error: 'Cette partie est terminée.' });
         leaveWatch(user); user.queuedAt = 0; wg.specs.add(user.key); user.watch = wg.id;
-        send(ws, { ...gameState(wg, null), t: 'spec_start', chatS: wg.chatS.slice(-50), specs: wg.specs.size });
+        send(ws, { ...gameState(wg, null), t: 'spec_start', chatS: wg.chatS.slice(-50), specs: wg.specs.size, tokens: tokOf(user.key), mybet: (wg.bets && wg.bets.get(user.key)) || null });
         pushSpecCount(wg); break;
       }
       case 'unspectate': leaveWatch(user); break;
