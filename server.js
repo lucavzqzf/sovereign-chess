@@ -187,9 +187,11 @@ function specUsers(g) { return [...g.specs].map((k) => users.get(k)).filter(Bool
 const tokens = new Map(); // clé du joueur -> jetons
 const TOK_START = 100, TOK_MIN = 20;
 const tokOf = (k) => (tokens.has(k) ? tokens.get(k) : TOK_START);
-function betsPub(g) {
+const VOTE_BONUS = 10, VOTE_MS = 10000; // +10 jetons si le vote est juste ; 10 s pour voter après avoir commencé à regarder
+function betsPub(g) { // votes (gratuits ou accompagnés d'un pari) : visibles par les joueurs et les spectateurs
   const o = { w: { n: 0, amt: 0 }, b: { n: 0, amt: 0 } };
-  if (g.bets) for (const b of g.bets.values()) { o[b.side].n++; o[b.side].amt += b.amt; }
+  if (g.votes) for (const s of g.votes.values()) o[s].n++;
+  if (g.bets) for (const b of g.bets.values()) o[b.side].amt += b.amt;
   return o;
 }
 function betsPush(g) {
@@ -197,15 +199,16 @@ function betsPush(g) {
   for (const k of new Set([g.white.key, g.black.key])) sendUser(users.get(k), msg);
   for (const sp of specUsers(g)) sendUser(sp, msg);
 }
-function betPayout(g, result) { // partie finie : les gagnants se partagent la cagnotte ; nulle / personne n'a gagné : tout le monde est remboursé
-  if (!g.bets || !g.bets.size) return;
+function betPayout(g, result) { // vote juste : +10 jetons ; pari juste : on récupère sa mise + autant ; nulle / partie annulée : paris remboursés, pas de bonus
   const win = result === '1-0' ? 'w' : result === '0-1' ? 'b' : null;
-  let pot = 0, sw = 0; for (const b of g.bets.values()) { pot += b.amt; if (b.side === win) sw += b.amt; }
-  const refund = !win || sw === 0;
-  for (const [k, b] of g.bets) {
-    const back = refund ? b.amt : b.side === win ? Math.floor((b.amt / sw) * pot) : 0;
-    tokens.set(k, tokOf(k) + back);
-    sendUser(users.get(k), { t: 'bet_result', id: g.id, bet: b.amt, back, refund, tokens: tokOf(k) });
+  const keys = new Set([...(g.votes ? g.votes.keys() : []), ...(g.bets ? g.bets.keys() : [])]);
+  for (const k of keys) {
+    const b = g.bets && g.bets.get(k); const side = (g.votes && g.votes.get(k)) || (b && b.side);
+    let back = 0, bonus = 0; const refund = !win;
+    if (refund) back = b ? b.amt : 0;
+    else { if (side === win) bonus = VOTE_BONUS; if (b && b.side === win) back = b.amt * 2; }
+    tokens.set(k, tokOf(k) + back + bonus);
+    sendUser(users.get(k), { t: 'bet_result', id: g.id, bet: b ? b.amt : 0, back, bonus, refund, right: !!win && side === win, tokens: tokOf(k) });
   }
 }
 function pushSpecCount(g) { const n = g.specs.size; for (const u of specUsers(g)) sendUser(u, { t: 'spec_count', id: g.id, n }); }
@@ -688,6 +691,15 @@ wss.on('connection', (ws) => {
         for (const sp of specUsers(target)) sendUser(sp, rmsg);
         break;
       }
+      case 'vote': { // vote gratuit des spectateurs : 10 s après avoir commencé à regarder
+        const target = user.watch ? games.get(user.watch) : null;
+        if (!target || target.status !== 'playing' || target.bot) return send(ws, { t: 'error', error: 'Aucune partie à voter.' });
+        if (Date.now() - (user.watchAt || 0) > VOTE_MS + 2000) return send(ws, { t: 'error', error: 'Trop tard : le vote dure 10 secondes.' });
+        if (!target.votes) target.votes = new Map();
+        if (target.votes.has(user.key)) return send(ws, { t: 'error', error: 'Tu as déjà voté.' });
+        const vs = m.side === 'w' ? 'w' : m.side === 'b' ? 'b' : null; if (!vs) return;
+        target.votes.set(user.key, vs); send(ws, { t: 'vote_ok', id: target.id, side: vs }); betsPush(target); break;
+      }
       case 'bet': { // pari d'un spectateur : seulement avant que la partie ne démarre vraiment (moins de 2 coups)
         const target = user.watch ? games.get(user.watch) : null;
         if (!target || target.status !== 'playing' || target.bot) return send(ws, { t: 'error', error: 'Aucune partie à parier.' });
@@ -698,6 +710,7 @@ wss.on('connection', (ws) => {
         if (!side || !(amt >= 1)) return send(ws, { t: 'error', error: 'Mise invalide.' });
         if (amt > tokOf(user.key)) return send(ws, { t: 'error', error: 'Pas assez de jetons.' });
         tokens.set(user.key, tokOf(user.key) - amt); target.bets.set(user.key, { side, amt });
+        if (!target.votes) target.votes = new Map(); target.votes.set(user.key, side); // parier = voter automatiquement pour ce joueur
         send(ws, { t: 'bet_ok', id: target.id, side, amt, tokens: tokOf(user.key) });
         betsPush(target); break;
       }
@@ -710,8 +723,8 @@ wss.on('connection', (ws) => {
         if (g) return send(ws, { t: 'error', error: 'Tu es en partie : tu ne peux pas en regarder une autre.' });
         const wg = games.get(Number(m.id));
         if (!wg || wg.status !== 'playing') return send(ws, { t: 'error', error: 'Cette partie est terminée.' });
-        leaveWatch(user); user.queuedAt = 0; wg.specs.add(user.key); user.watch = wg.id;
-        send(ws, { ...gameState(wg, null), t: 'spec_start', chatS: wg.chatS.slice(-50), specs: wg.specs.size, tokens: tokOf(user.key), mybet: (wg.bets && wg.bets.get(user.key)) || null });
+        leaveWatch(user); user.queuedAt = 0; wg.specs.add(user.key); user.watch = wg.id; user.watchAt = Date.now();
+        send(ws, { ...gameState(wg, null), t: 'spec_start', chatS: wg.chatS.slice(-50), specs: wg.specs.size, tokens: tokOf(user.key), mybet: (wg.bets && wg.bets.get(user.key)) || null, myvote: (wg.votes && wg.votes.get(user.key)) || null });
         pushSpecCount(wg); break;
       }
       case 'unspectate': leaveWatch(user); break;
